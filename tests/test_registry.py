@@ -62,3 +62,11 @@ def test_place_from_city_court():
     assert place(Decision(file="", court="Межрайонный суд по гражданским делам города Шымкент")) == "Шымкент"
     assert place(Decision(file="", court="Суд города Актобе")) == "Актобе"
     assert place(Decision(file="", court="Специализированный межрайонный экономический суд города Астаны")) == "Астана"
+
+
+def test_housing_note_for_mixed_categories():
+    """Жалобы на нотариусов чаще про кредиты банков: в «Примечание» пишем, есть ли связь с ЖКХ."""
+    from sud_parser.practice.registry import housing_note
+    assert housing_note("взыскатель ОСИ «Дом», долг за содержание общего имущества").startswith("связь с ЖКХ: есть")
+    assert housing_note("исполнительная надпись по договору займа АО «Банк»; заявитель просит отменить") \
+        == "связь с ЖКХ: не найдена"  # «просит» — не «ОСИ»

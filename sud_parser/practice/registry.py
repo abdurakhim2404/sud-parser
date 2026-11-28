@@ -249,7 +249,23 @@ def read_manifest(folder: Path) -> dict[str, Meta]:
     return out
 
 
-def to_row(d: Decision, meta: Meta, courts: dict[str, str], who: str, rel_file: str) -> list:
+# Категории, где спор бывает и не про ЖКХ: жалобы на нотариусов (исполнительные надписи чаще по кредитам банков
+# и МФО), на ЧСИ. Для них пишем в «Примечание», нашлась ли в тексте связь с ЖКХ, чтобы такие дела можно было отобрать.
+MIXED_CATEGORIES = {"2588", "70"}
+HOUSING_WORDS = re.compile(
+    r"коммунальн\w* услуг|(?-i:\bОСИ\b|\bКСК\b)|мүлік иелерінің бірлестіг|кондоминиум|"
+    r"содержани\w* общего имущества|теплоэнерг|теплоснаб|водоканал|электроэнерг|за жиль|коммуналдық қызмет|"
+    r"газоснабж|QAZAQGAZ|телекоммуникац|[КҚ]азахтелеком|вывоз\w* (?:тв[её]рд|мусор)|\bТБО\b|квартплат|"
+    r"жилищн\w* (?:кооператив|инспекц)", re.I)
+
+
+def housing_note(text: str) -> str:
+    m = HOUSING_WORDS.search(text)
+    return f"связь с ЖКХ: есть («{' '.join(m.group(0).split())}»)" if m else "связь с ЖКХ: не найдена"
+
+
+def to_row(d: Decision, meta: Meta, courts: dict[str, str], who: str, rel_file: str,
+           text: str = "") -> list:
     cid, cname = category(meta.portal_category)
     osi_plaintiff = any(party_kind(p) == OSI for p in d.plaintiffs)
     osi_defendant = any(party_kind(p) == OSI for p in d.defendants)
@@ -259,6 +275,8 @@ def to_row(d: Decision, meta: Meta, courts: dict[str, str], who: str, rel_file: 
         notes.append(meta.note)
     if meta.portal_category and not cid:
         notes.append("категория портала: " + " ".join(meta.portal_category.split())[:120])
+    if cid in MIXED_CATEGORIES and text:
+        notes.append(housing_note(text))
     if d.counter_outcome:
         notes.append(f"встречный иск: {d.counter_outcome}")
     if d.warnings:
@@ -279,7 +297,7 @@ def to_row(d: Decision, meta: Meta, courts: dict[str, str], who: str, rel_file: 
         party_type(d.plaintiffs[0], osi_defendant, d.topic) if d.plaintiffs else "Прочее",
         side(d.defendants) or ("нет (особое производство)" if d.special else "не распознан"),
         party_type(d.defendants[0], osi_plaintiff, d.topic, defendant=True, claim=d.claim)
-        if d.defendants else "Прочее",
+        if d.defendants else ("" if d.special else "Прочее"),  # в особом производстве ответчика нет
         side(d.third_parties),
         d.masked(" ".join(d.claim.split()))[:300],
         str(round(d.claim_amount)) if d.claim_amount else "",  # пусто: в тексте решения суммы иска нет
@@ -335,10 +353,11 @@ def build(sources: list[tuple[Path, str, str]], out: Path, who: str, json_out: P
             safe_case(d.case_number) + src.suffix.lower())
         (out / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, out / rel)
-        row = to_row(d, meta, courts, who, rel.as_posix())
+        text = read_text(src)
+        row = to_row(d, meta, courts, who, rel.as_posix(), text)
         rows.append(row)
         if json_out:
-            records.append(acts.to_record(d, dict(zip(COLUMNS, row)), read_text(src), *party_types(d),
+            records.append(acts.to_record(d, dict(zip(COLUMNS, row)), text, *party_types(d),
                                           link=links.get(d.case_number, "")))
     rows.sort(key=lambda r: (r[1], r[4], r[3]))
     if json_out:
