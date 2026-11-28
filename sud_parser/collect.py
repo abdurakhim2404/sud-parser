@@ -669,6 +669,8 @@ class DonePieces:
 
 
 FAILED_PIECES_FILE = "_failed_pieces.txt"
+UNOPENED_LIMIT = 3  # столько дел подряд не открылось — портал не отдаёт дела
+COOLDOWN = 600  # секунд отдыха порталу после этого
 MAX_FAILS = 2  # после стольких неудачных запусков часть откладывается до --retry-failed
 
 
@@ -875,6 +877,19 @@ def download_by_pieces(portal: Portal, manifest: Manifest, out: Path, args) -> N
         state["complete"] = False
         return taken
 
+    def portal_refuses(label: str, status: str) -> bool:
+        """Несколько дел подряд не открылись: портал перестал отдавать дела (перегрузка или ограничение).
+        На каждое такое дело уходит ~8 минут ожиданий, поэтому часть прерываем и даём порталу отдохнуть."""
+        state["unopened"] = state.get("unopened", 0) + 1 if status == "не открылось" else 0
+        if state["unopened"] < UNOPENED_LIMIT:
+            return False
+        state["unopened"] = 0
+        portal.log(f"  {label}: {UNOPENED_LIMIT} дела подряд не открылись — прерываю часть, жду {COOLDOWN // 60} мин")
+        if not portal.logged_in():
+            portal.relogin()
+        time.sleep(COOLDOWN)
+        return True
+
     def take(label: str, found: int) -> int:
         state["complete"] = True
         taken, page_no = 0, 1
@@ -895,6 +910,8 @@ def download_by_pieces(portal: Portal, manifest: Manifest, out: Path, args) -> N
                 taken += status == "ok"
                 if status not in ("ok", "нет решений"):  # не открылось / не скачалось — часть пройдём ещё раз
                     state["complete"] = False
+                if portal_refuses(label, status):
+                    return fail(taken)
                 portal.back_to_list()
                 time.sleep(args.pause)
             if page_no * 10 >= min(found, PIECE_LIMIT):
@@ -942,6 +959,8 @@ def download_by_pieces(portal: Portal, manifest: Manifest, out: Path, args) -> N
                 taken += status == "ok"
                 if status not in ("ok", "нет решений"):
                     state["complete"] = False
+                if portal_refuses(label, status):
+                    return fail(taken)
                 portal.back_to_list()
                 time.sleep(args.pause)
             if page_no * 10 >= total:
