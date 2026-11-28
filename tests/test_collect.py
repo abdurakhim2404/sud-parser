@@ -262,3 +262,37 @@ def test_bot_check_stops_and_is_not_swallowed():
             pytest.fail("BotCheck поймана как обычный сбой")
     Page.text = "Банк судебных актов"
     portal.check_not_blocked()
+
+
+def test_max_cases_stops_run(tmp_path):
+    """--max-cases: открыли столько дел — останавливаемся (журнал уже записан, следующий запуск продолжит)."""
+    from sud_parser.collect import RUN, RunLimit
+    RUN.update(opened=0, max=2)
+    try:
+        m = Manifest(tmp_path)
+        m.add(Row("1/1", "", ""), 1, "ok", ["a.docx"])
+        with pytest.raises(RunLimit):
+            m.add(Row("1/2", "", ""), 1, "нет решений", [])
+        assert Manifest(tmp_path).done == {"1/1", "1/2"}
+    finally:
+        RUN.update(opened=0, max=0)
+
+
+def test_check_only_reports_bot_check():
+    from sud_parser import collect as c
+
+    class Page:
+        text = "Проверка не пройдена"
+
+        def goto(self, url):
+            pass
+
+        def inner_text(self, sel, timeout=None):
+            return self.text
+
+    page, log = Page(), []
+    portal = c.Portal(page, pause=0, log=log.append)
+    assert c.check_portal(portal, log.append, wait=0.1) == 3
+    page.text = "Банк судебных актов"
+    assert c.check_portal(portal, log.append, wait=0.1) == 0
+    assert "по-прежнему" in log[0] and "нет" in log[1]

@@ -61,6 +61,14 @@ class Row:
     category: str
 
 
+class RunLimit(BaseException):
+    """Открыли за запуск столько дел, сколько разрешено (--max-cases): мягко останавливаемся."""
+
+
+# Сколько дел открыто за этот запуск и сколько можно (0 — без ограничения). Общий счётчик на все категории.
+RUN = {"opened": 0, "max": 0}
+
+
 class Manifest:
     """Журнал скачанного: позволяет продолжить после остановки и не качать дело дважды."""
 
@@ -89,6 +97,9 @@ class Manifest:
             self.done.add(row.case_number)
         if status == "ok":
             self.saved += 1
+        RUN["opened"] += 1
+        if RUN["max"] and RUN["opened"] >= RUN["max"]:
+            raise RunLimit
 
 
 def search_body(args) -> dict:
@@ -556,6 +567,22 @@ def jobs(args) -> list[tuple[argparse.Namespace, str]]:
     return out
 
 
+def check_portal(portal, log, wait: float = 15) -> int:
+    """Только открыть портал и посмотреть, есть ли проверка на автоматизацию. Без входа и поиска:
+    одна загрузка страницы, чтобы следить, сняли ли защиту. 0 — проверки нет, 3 — есть."""
+    portal.page.goto(PORTAL)
+    deadline = time.time() + wait  # проверка появляется не сразу, а после скриптов страницы
+    try:
+        while time.time() < deadline:
+            portal.check_not_blocked()
+            time.sleep(1)
+    except BotCheck:
+        log(f"Проверка {datetime.now():%d.%m %H:%M}: портал по-прежнему показывает «Проверка не пройдена».")
+        return 3
+    log(f"Проверка {datetime.now():%d.%m %H:%M}: защиты от автоматизации нет — можно осторожно продолжать сбор.")
+    return 0
+
+
 class BotCheck(BaseException):
     """Портал показал «Проверка не пройдена. Закройте средства автоматизации…».
     BaseException, чтобы её не поймали обработчики сбоев портала (except Exception) и не начали повторять."""
@@ -574,6 +601,9 @@ def collect(args, log=say) -> int:
             viewport={"width": 1400, "height": 900})
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         portal = Portal(page, args.pause, log)
+        RUN.update(opened=0, max=getattr(args, "max_cases", 0) or 0)
+        if getattr(args, "check_only", False):
+            return check_portal(portal, log)
         try:
             portal.wait_login(args.login_wait)  # один вход по ЭЦП на все категории
             portal.open_bank()
@@ -618,6 +648,8 @@ def collect(args, log=say) -> int:
                 log(f"Готово: дел с решениями {manifest.saved}. Папка: {out.resolve()}")
         except KeyboardInterrupt:
             log("Остановлено. Повторный запуск продолжит с этого места.")
+        except RunLimit:
+            log(f"Открыто {RUN['opened']} дел — это лимит запуска (--max-cases). Следующий запуск продолжит с этого места.")
         except BotCheck as exc:
             log(f"!!! Портал распознал автоматизацию («{exc}»). Сбор остановлен, повторять и обходить нельзя.")
             portal.debug_snapshot("bot_check")
@@ -1067,6 +1099,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pause", type=float, default=4.0, help="пауза между делами, секунд")
     p.add_argument("--retry-failed", action="store_true",
                    help=f"пройти и отложенные части (не удались {MAX_FAILS} раза: портал не листал страницы)")
+    p.add_argument("--max-cases", type=int, default=0,
+                   help="сколько дел открыть за запуск (0 — без ограничения), чтобы не нагружать портал")
+    p.add_argument("--check-only", action="store_true",
+                   help="только открыть портал и проверить, нет ли «Проверка не пройдена» (без входа и поиска)")
     p.add_argument("--login-wait", type=int, default=10, help="сколько минут ждать входа по ЭЦП")
     p.add_argument("--out", default="", help="папка для решений (по умолчанию data/collected/<дата>)")
     args = p.parse_args(argv)
