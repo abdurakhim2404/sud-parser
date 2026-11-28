@@ -152,6 +152,59 @@ def test_split_search_skips_done_pieces_after_restart(tmp_path):
     assert portal3.searches == []
 
 
+def test_split_search_defers_piece_that_keeps_failing(tmp_path):
+    """Суд, где портал раз за разом не листает страницы, после 2 неудачных запусков не ищем —
+    иначе каждый перезапуск часами проверяет его заново. --retry-failed возвращает его."""
+    from sud_parser.collect import DonePieces, FailedPieces, split_search
+    args = Namespace(pause=0, category="", case_type="CIVIL", region="", result="")
+    state = {"ok": True}
+
+    def handle(label, found):
+        state["ok"] = label != "Обл1 / Суд Б"
+        return found
+
+    def run(**extra):
+        portal = _FakeSplitPortal()
+        run_args = Namespace(**{**vars(args), **extra})
+        split_search(portal, run_args, handle, [], done=DonePieces(tmp_path), complete=lambda: state["ok"],
+                     failed=FailedPieces(tmp_path))
+        return portal.searches
+
+    assert ("Обл1", "Суд Б") in run()  # 1-я неудача
+    assert ("Обл1", "Суд Б") in run()  # 2-я неудача
+    assert FailedPieces(tmp_path).count("Обл1 / Суд Б") == 2
+    assert FailedPieces(tmp_path).count("Обл1") == 0  # поделённую часть не откладываем
+    assert run() == [("", ""), ("Обл1", "")]  # отложено: в сам суд не идём
+    assert "весь запрос" not in DonePieces(tmp_path)  # но и пройденным не считаем
+
+    assert ("Обл1", "Суд Б") in run(retry_failed=True)  # отдельный прогон пробует снова
+    assert FailedPieces(tmp_path).count("Обл1 / Суд Б") == 3
+
+
+def test_failed_pieces_not_counted_when_search_itself_fails(tmp_path):
+    """403/таймаут поиска — сбой портала, а не части: такие части не откладываем."""
+    from sud_parser.collect import FailedPieces, split_search
+
+    class Broken(_FakeSplitPortal):
+        def search(self, args, region="", court="", result=""):
+            raise RuntimeError("портал ответил 403")
+
+        def logged_in(self):
+            return True
+
+        def open_bank_again(self):
+            pass
+
+    args = Namespace(pause=0, category="", case_type="CIVIL", region="", result="")
+    import sud_parser.collect as c
+    sleep, c.time.sleep = c.time.sleep, lambda s: None
+    try:
+        split_search(Broken(), args, lambda l, f: f, [], failed=FailedPieces(tmp_path))
+    finally:
+        c.time.sleep = sleep
+    assert FailedPieces(tmp_path).counts == {}
+
+
 PORTAL_CATEGORIES = [
     "О взыскании платы за жилье и коммунальные услуги",
     "О взыскании расходов на содержание общего имущества объекта кондоминиума",

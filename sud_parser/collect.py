@@ -668,22 +668,68 @@ class DonePieces:
                 f.write(label + "\n")
 
 
+FAILED_PIECES_FILE = "_failed_pieces.txt"
+MAX_FAILS = 2  # после стольких неудачных запусков часть откладывается до --retry-failed
+
+
+class FailedPieces:
+    """Сколько запусков подряд часть не удалась (портал не листает страницы, дела не открываются).
+    Такие части повторно ищутся при каждом перезапуске и съедают часы без новых решений —
+    после MAX_FAILS неудач их откладываем и докачиваем отдельным прогоном (--retry-failed)."""
+
+    def __init__(self, out: Path | None):
+        self.path = out / FAILED_PIECES_FILE if out else None
+        self.counts: dict[str, int] = {}
+        if self.path and self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                label, _, n = line.rpartition("\t")
+                if label and n.isdigit():
+                    self.counts[label] = int(n)
+
+    def count(self, label: str) -> int:
+        return self.counts.get(label, 0)
+
+    def add(self, label: str) -> None:
+        self.counts[label] = self.count(label) + 1
+        self._save()
+
+    def clear(self, label: str) -> None:
+        if self.counts.pop(label, None) is not None:
+            self._save()
+
+    def _save(self) -> None:
+        if self.path:
+            self.path.write_text("".join(f"{k}\t{v}\n" for k, v in self.counts.items()), encoding="utf-8")
+
+
 def split_search(portal: Portal, args, handle, pieces: list[dict], on_change=lambda: None, unfiltered=None,
-                 done: DonePieces | None = None, complete=lambda: True) -> None:
+                 done: DonePieces | None = None, complete=lambda: True, failed: FailedPieces | None = None) -> None:
     """Искать по частям до 50 дел (область -> суд -> результат) и для каждой части вызвать
     handle(label, found) -> сколько дел из неё взято. Части записываются в pieces.
     unfiltered(label, region, court) — если часть больше 50 и делить нечем (см. ниже).
-    done — пройденные части (их пропускаем); complete() — прошёл ли последний handle без сбоев."""
+    done — пройденные части (их пропускаем); complete() — прошёл ли последний handle без сбоев.
+    failed — неудачные части: после MAX_FAILS запусков пропускаем (кроме --retry-failed)."""
     done = done if done is not None else DonePieces(None)
+    failed = failed if failed is not None else FailedPieces(None)
+    retry = getattr(args, "retry_failed", False)
+    # Считаем неудачей части только сбой при скачивании её дел (листание, открытие дел). Сбой самого
+    # поиска (403, таймаут) или поделённая часть — не её вина: такие не откладываем.
+    fetched: set[str] = set()
 
     def piece(region: str, court: str, result: str) -> bool:
         """True — часть пройдена целиком."""
         label = " / ".join(x for x in (region, court, result) if x) or "весь запрос"
         if label in done:
             return True
+        if not retry and failed.count(label) >= MAX_FAILS:
+            portal.log(f"  {label}: отложено — не удалось {failed.count(label)} раза (докачать: --retry-failed)")
+            return False  # родитель не помечается пройденным, но и время на эту часть не тратим
         ok = piece_body(region, court, result, label)
         if ok:
             done.add(label)
+            failed.clear(label)
+        elif label in fetched:
+            failed.add(label)
         return ok
 
     def piece_body(region: str, court: str, result: str, label: str) -> bool:
@@ -714,6 +760,7 @@ def split_search(portal: Portal, args, handle, pieces: list[dict], on_change=lam
             on_change()
             return False
         if found <= PIECE_LIMIT:
+            fetched.add(label)
             got = handle(label, found) if found else 0
             pieces.append({"piece": label, "found": found, "listed": got, "note": ""})
             portal.log(f"  {label}: найдено {found}, взято {got}")
@@ -737,6 +784,7 @@ def split_search(portal: Portal, args, handle, pieces: list[dict], on_change=lam
         if not sub and unfiltered is not None and getattr(args, "category", ""):
             # «Результат рассмотрения» на портале пустой, делить нечем. Но 5 страниц — ограничение только
             # для поиска с категорией: ищем без неё и берём дела нужной категории по колонке выдачи.
+            fetched.add(label)
             got = unfiltered(label, region, court)
             pieces.append({"piece": label, "found": found, "listed": got, "note": "больше 50: без категории, отбор по колонке"})
             portal.log(f"  {label}: найдено {found}, поиск без категории — взято {got}")
@@ -744,6 +792,7 @@ def split_search(portal: Portal, args, handle, pieces: list[dict], on_change=lam
             return complete()
         if not sub:  # делить больше не на что: берём первые 50
             portal.debug_snapshot("no-split")  # чтобы разобраться, почему не разделилось
+            fetched.add(label)
             got = handle(label, PIECE_LIMIT)
             pieces.append({"piece": label, "found": found, "listed": got, "note": "больше 50, взяты первые 50"})
             portal.log(f"  {label}: найдено {found}, делить дальше нечем — взяты первые {got}")
@@ -908,7 +957,7 @@ def download_by_pieces(portal: Portal, manifest: Manifest, out: Path, args) -> N
             time.sleep(args.pause / 2)
 
     split_search(portal, args, take, pieces, lambda: save_pieces(out, pieces), take_without_category,
-                 done=DonePieces(out), complete=lambda: state["complete"])
+                 done=DonePieces(out), complete=lambda: state["complete"], failed=FailedPieces(out))
     found_sum = sum(int(p["found"] or 0) for p in pieces if not p["note"] or p["note"].startswith("больше"))
     portal.log(f"Найдено по частям: {found_sum}; дел с решениями в папке: {manifest.saved}")
 
@@ -972,6 +1021,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="сколько дел с решениями скачать (по умолчанию 50; с --categories — все)")
     p.add_argument("--max-pages", type=int, default=200)
     p.add_argument("--pause", type=float, default=4.0, help="пауза между делами, секунд")
+    p.add_argument("--retry-failed", action="store_true",
+                   help=f"пройти и отложенные части (не удались {MAX_FAILS} раза: портал не листал страницы)")
     p.add_argument("--login-wait", type=int, default=10, help="сколько минут ждать входа по ЭЦП")
     p.add_argument("--out", default="", help="папка для решений (по умолчанию data/collected/<дата>)")
     args = p.parse_args(argv)
