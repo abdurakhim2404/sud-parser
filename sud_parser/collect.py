@@ -142,6 +142,15 @@ class Portal:
         self.category_alias: dict[str, str] = {}
         self.portal_categories: list[str] = []
 
+    def check_not_blocked(self) -> None:
+        """Портал распознал автоматизацию — сразу стоп: обходить такую проверку нельзя."""
+        try:
+            body = self.page.inner_text("body", timeout=5_000)
+        except Exception:  # noqa: BLE001 — страница меняется; проверим в следующий раз
+            return
+        if BOT_CHECK_RE.search(body):
+            raise BotCheck(" ".join(BOT_CHECK_RE.search(body).group(0).split()))
+
     def button(self, text: str):
         return self.page.get_by_role("button", name=text, exact=True)
 
@@ -150,6 +159,7 @@ class Portal:
         self.log("Войдите на портал по ЭЦП в открывшемся окне Chrome. Программа ждёт…")
         deadline = time.time() + timeout_min * 60
         while time.time() < deadline:
+            self.check_not_blocked()
             # после входа в меню появляется кнопка выхода/кабинета и ссылка на банк актов
             if self.page.locator("a[href='/court-acts']").count() and self.page.locator("a[href='/cabinet']").count():
                 self.log("Вход выполнен.")
@@ -250,6 +260,7 @@ class Portal:
         raise ValueError(f"нет варианта «{value}» в поле {label}")
 
     def logged_in(self) -> bool:
+        self.check_not_blocked()
         return bool(self.page.locator("a[href='/cabinet']").count())
 
     def relogin(self, timeout_min: int = 30) -> None:
@@ -392,6 +403,8 @@ class Portal:
                     return total
             elif "дело не найдено" in body:  # «По заданным реквизитам дело не найдено»
                 return 0
+            elif BOT_CHECK_RE.search(body):
+                raise BotCheck("Проверка не пройдена")
             time.sleep(0.5)
         raise TimeoutError("Список дел не загрузился")
 
@@ -543,6 +556,14 @@ def jobs(args) -> list[tuple[argparse.Namespace, str]]:
     return out
 
 
+class BotCheck(BaseException):
+    """Портал показал «Проверка не пройдена. Закройте средства автоматизации…».
+    BaseException, чтобы её не поймали обработчики сбоев портала (except Exception) и не начали повторять."""
+
+
+BOT_CHECK_RE = re.compile(r"Проверка не пройдена|Закройте средства автоматизации", re.I)
+
+
 def collect(args, log=say) -> int:
     from playwright.sync_api import sync_playwright
 
@@ -597,6 +618,10 @@ def collect(args, log=say) -> int:
                 log(f"Готово: дел с решениями {manifest.saved}. Папка: {out.resolve()}")
         except KeyboardInterrupt:
             log("Остановлено. Повторный запуск продолжит с этого места.")
+        except BotCheck as exc:
+            log(f"!!! Портал распознал автоматизацию («{exc}»). Сбор остановлен, повторять и обходить нельзя.")
+            portal.debug_snapshot("bot_check")
+            return 3
         except (RuntimeError, TimeoutError, ValueError) as exc:
             log(f"Остановлено: {exc}. Повторный запуск продолжит с этого места.")
         finally:

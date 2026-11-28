@@ -242,3 +242,23 @@ def test_court_fits_skips_non_region_entries():
     assert not court_fits("Упразднённые суды (c 2022 года)", "CIVIL")
     assert court_fits("Область Жетісу", "CIVIL")
     assert court_fits("город Алматы", "CIVIL")
+
+
+def test_bot_check_stops_and_is_not_swallowed():
+    """«Проверка не пройдена» — сразу стоп. BotCheck не ловится обработчиками сбоев (except Exception)."""
+    from sud_parser.collect import BotCheck, Portal
+
+    class Page:
+        text = "Проверка не пройдена. Закройте средства автоматизации и инструменты разработчика"
+
+        def inner_text(self, sel, timeout=None):
+            return self.text
+
+    portal = Portal(Page(), pause=0, log=lambda m: None)
+    with pytest.raises(BotCheck):
+        try:
+            portal.check_not_blocked()
+        except Exception:  # так устроены повторы в сборщике — проверка должна пройти мимо
+            pytest.fail("BotCheck поймана как обычный сбой")
+    Page.text = "Банк судебных актов"
+    portal.check_not_blocked()
