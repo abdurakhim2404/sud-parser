@@ -578,6 +578,7 @@ def check_portal(portal, log, wait: float = 15) -> int:
             time.sleep(1)
     except BotCheck:
         log(f"Проверка {datetime.now():%d.%m %H:%M}: портал по-прежнему показывает «Проверка не пройдена».")
+        portal.debug_snapshot("bot_check")  # снимок в data/collected/_debug — показать, что видит программа
         return 3
     log(f"Проверка {datetime.now():%d.%m %H:%M}: защиты от автоматизации нет — можно осторожно продолжать сбор.")
     return 0
